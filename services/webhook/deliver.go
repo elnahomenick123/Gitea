@@ -1,24 +1,27 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"code.gitea.io/gitea/models"
-	"code.gitea.io/gitea/modules/setting"
 	"code.gitea.io/gitea/modules/log"
+	"code.gitea.io/gitea/modules/setting"
 )
 
-// deliverWebhook sends a single webhook request and handles retries/back‑off.
-// It is called by the worker pool in a separate goroutine.
+// deliverWebhook sends the payload to the given webhook URL.
+// It respects the global webhook timeout and handles HTTP 429 responses
+// with a context‑aware backoff, ensuring no mutexes are held during the wait.
 func deliverWebhook(ctx context.Context, hook *models.Webhook, payload []byte) error {
-	// Build the HTTP request.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, io.NopCloser(bytes.NewReader(payload)))
+	// Build the request with the provided context.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// Add any custom headers defined on the webhook.
@@ -26,53 +29,49 @@ func deliverWebhook(ctx context.Context, hook *models.Webhook, payload []byte) e
 		req.Header.Set(k, v)
 	}
 
-	// Ensure the HTTP client respects the global webhook timeout.
+	// HTTP client with a timeout taken from the Gitea settings.
 	client := &http.Client{
 		Timeout: time.Duration(setting.Webhook.Timeout) * time.Second,
 	}
 
-	// Perform the request.
+	// Execute the request.
 	resp, err := client.Do(req)
 	if err != nil {
-		// Network error – treat as a temporary failure.
-		return err
+		return fmt.Errorf("execute request: %w", err)
 	}
-	defer resp.Body.Close()
+	// Ensure the body is fully read and closed.
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
 
-	// Read the response body (discarded, but needed to reuse connections).
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	// Successful delivery.
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
-	}
-
-	// Handle rate‑limit (429) specially.
+	// Handle rate‑limit (429) responses.
 	if resp.StatusCode == http.StatusTooManyRequests {
 		backoff := parseRetryAfter(resp.Header.Get("Retry-After"))
 		if backoff <= 0 {
-			// Fallback to a sensible default back‑off.
+			// Default backoff if the header is missing or malformed.
 			backoff = 5 * time.Second
 		}
-		log.Warn("Webhook %s hit rate limit, backing off for %s", hook.URL, backoff)
+		log.Debug("Webhook %s returned 429, backing off for %s", hook.URL, backoff)
 
-		// Wait for the back‑off period or context cancellation.
+		// Wait for either the backoff duration or context cancellation.
 		select {
 		case <-time.After(backoff):
-			// Continue to retry after the back‑off.
+			// Retry once after the backoff.
 			return deliverWebhook(ctx, hook, payload)
 		case <-ctx.Done():
-			// Context cancelled – abort retry.
 			return ctx.Err()
 		}
 	}
 
-	// For other non‑2xx responses, treat as a failure (could be retried by the caller).
-	return fmt.Errorf("webhook delivery failed with status %d", resp.StatusCode)
+	// Any non‑2xx status is considered a failure.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("webhook delivery failed with status %d", resp.StatusCode)
+	}
+	return nil
 }
 
-// parseRetryAfter interprets the Retry‑After header according to RFC 7231.
-// It returns a duration to wait, or zero if parsing fails.
+// parseRetryAfter interprets the Retry-After header.
+// It supports both HTTP‑date and delta‑seconds formats.
+// Returns a duration; zero means the header could not be parsed.
 func parseRetryAfter(header string) time.Duration {
 	if header == "" {
 		return 0
@@ -81,7 +80,7 @@ func parseRetryAfter(header string) time.Duration {
 	if secs, err := strconv.Atoi(header); err == nil {
 		return time.Duration(secs) * time.Second
 	}
-	// Fallback to HTTP-date format.
+	// Fallback to HTTP date parsing.
 	if t, err := http.ParseTime(header); err == nil {
 		return time.Until(t)
 	}
